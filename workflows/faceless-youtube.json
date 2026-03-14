@@ -1,0 +1,803 @@
+{
+  "name": "Faceless YouTube Automation",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "triggerAtHour": 6,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      },
+      "id": "cron-trigger",
+      "name": "Daily 6AM UTC Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "jsCode": "const workDir = '/tmp/youtube-automation';\nconst fs = require('fs');\nif (!fs.existsSync(workDir)) {\n  fs.mkdirSync(workDir, { recursive: true });\n}\n\n// Create a run ID to prevent cron overlap\nconst runId = Date.now().toString();\nconst lockFile = `${workDir}/.lock`;\n\nif (fs.existsSync(lockFile)) {\n  const lockAge = Date.now() - parseInt(fs.readFileSync(lockFile, 'utf8'), 10);\n  // If lock is older than 30 minutes, it's stale\n  if (lockAge < 30 * 60 * 1000) {\n    throw new Error('Another pipeline run is in progress (lock file exists). Skipping.');\n  }\n}\n\nfs.writeFileSync(lockFile, runId);\n\nreturn [{ json: { workDir, runId, lockFile, timestamp: new Date().toISOString() } }];"
+      },
+      "id": "setup-workspace",
+      "name": "Setup Workspace & Lock",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [220, 0]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "https://trends.google.com/trending/rss?geo=ZA",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "text"
+            }
+          }
+        }
+      },
+      "id": "fetch-trends",
+      "name": "Fetch Google Trends RSS",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [440, 0],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const rssText = $input.first().json.data;\n\n// Parse RSS XML to extract trending topics\n// Google Trends RSS uses <item><title> for topic names\nconst titleRegex = /<item>\\s*<title><!\\[CDATA\\[(.+?)\\]\\]><\\/title>/g;\nconst titles = [];\nlet match;\n\nwhile ((match = titleRegex.exec(rssText)) !== null && titles.length < 3) {\n  titles.push(match[1].trim());\n}\n\n// Fallback: try without CDATA wrapper\nif (titles.length === 0) {\n  const simpleTitleRegex = /<item>[\\s\\S]*?<title>([^<]+)<\\/title>/g;\n  while ((match = simpleTitleRegex.exec(rssText)) !== null && titles.length < 3) {\n    const title = match[1].trim();\n    // Skip the channel title\n    if (title !== 'Daily Search Trends' && title !== 'Trending Searches') {\n      titles.push(title);\n    }\n  }\n}\n\nif (titles.length === 0) {\n  throw new Error('No trending topics found in RSS feed. Raw response length: ' + (rssText ? rssText.length : 0));\n}\n\nconst workDir = $('Setup Workspace & Lock').first().json.workDir;\n\nreturn [{\n  json: {\n    topics: titles,\n    selectedTopic: titles[0],\n    allTopics: titles.join(', '),\n    workDir\n  }\n}];"
+      },
+      "id": "parse-trends",
+      "name": "Parse Trending Topics",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [660, 0],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-api-key",
+              "value": "={{ $credentials.anthropicApi.apiKey }}"
+            },
+            {
+              "name": "anthropic-version",
+              "value": "2023-06-01"
+            },
+            {
+              "name": "content-type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"claude-haiku-4-5-20251001\",\n  \"max_tokens\": 2048,\n  \"system\": \"You are a YouTube content strategist for a faceless educational channel targeting South African and global audiences. Generate engaging 60-second video scripts.\\n\\nReturn ONLY valid JSON with this exact structure:\\n{\\n  \\\"hook\\\": \\\"Attention-grabbing question or stat for first 5 seconds\\\",\\n  \\\"body\\\": \\\"45 seconds of content covering 3 key points, conversational tone\\\",\\n  \\\"cta\\\": \\\"10-second call to action: subscribe + comment prompt\\\",\\n  \\\"full_script\\\": \\\"Complete narration text (hook + body + cta concatenated naturally)\\\",\\n  \\\"title\\\": \\\"YouTube title under 60 chars, curiosity-driven\\\",\\n  \\\"description\\\": \\\"2 paragraphs + 3 hashtags\\\",\\n  \\\"tags\\\": [\\\"array\\\", \\\"of\\\", \\\"8\\\", \\\"youtube\\\", \\\"tags\\\"],\\n  \\\"pexels_search_queries\\\": [\\\"5 search terms for relevant stock footage\\\"]\\n}\\n\\nRules:\\n- Hook must be a surprising stat or provocative question\\n- Body should have exactly 3 numbered points\\n- full_script should read naturally when spoken aloud\\n- Title must use curiosity gap (\\\"Why X...\\\", \\\"The Truth About...\\\", \\\"How X Changed...\\\")\\n- Tags should mix broad and specific terms\\n- pexels_search_queries should be concrete visual scenes, not abstract concepts\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Create a 60-second video script about this trending topic: {{ $json.selectedTopic }}\\n\\nOther trending topics for context: {{ $json.allTopics }}\"\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "generate-script",
+      "name": "Generate Script via Claude",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [880, 0],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const response = $input.first().json;\n\n// Extract text content from Claude API response\nlet textContent = '';\nif (response.content && Array.isArray(response.content)) {\n  for (const block of response.content) {\n    if (block.type === 'text') {\n      textContent += block.text;\n    }\n  }\n} else if (typeof response === 'string') {\n  textContent = response;\n}\n\n// Extract JSON from response (handle markdown code blocks)\nlet jsonStr = textContent;\nconst codeBlockMatch = textContent.match(/```(?:json)?\\s*([\\s\\S]*?)```/);\nif (codeBlockMatch) {\n  jsonStr = codeBlockMatch[1].trim();\n} else {\n  // Try to find JSON object directly\n  const jsonMatch = textContent.match(/\\{[\\s\\S]*\\}/);\n  if (jsonMatch) {\n    jsonStr = jsonMatch[0];\n  }\n}\n\nlet script;\ntry {\n  script = JSON.parse(jsonStr);\n} catch (e) {\n  throw new Error('Failed to parse Claude response as JSON: ' + e.message + '\\nRaw: ' + textContent.substring(0, 500));\n}\n\n// Validate required fields\nconst required = ['hook', 'body', 'cta', 'full_script', 'title', 'description', 'tags', 'pexels_search_queries'];\nfor (const field of required) {\n  if (!script[field]) {\n    throw new Error(`Missing required field: ${field}`);\n  }\n}\n\nif (!Array.isArray(script.pexels_search_queries) || script.pexels_search_queries.length === 0) {\n  throw new Error('pexels_search_queries must be a non-empty array');\n}\n\nconst workDir = $('Setup Workspace & Lock').first().json.workDir;\nconst topic = $('Parse Trending Topics').first().json.selectedTopic;\n\nreturn [{\n  json: {\n    ...script,\n    topic,\n    workDir\n  }\n}];"
+      },
+      "id": "parse-script",
+      "name": "Parse Script JSON",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1100, 0],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const script = $input.first().json;\nconst queries = script.pexels_search_queries.slice(0, 5);\n\n// Output one item per search query for the loop\nreturn queries.map((query, index) => ({\n  json: {\n    query,\n    index,\n    workDir: script.workDir\n  }\n}));"
+      },
+      "id": "split-pexels-queries",
+      "name": "Split Pexels Queries",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1320, 0]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "=https://api.pexels.com/videos/search?query={{ encodeURIComponent($json.query) }}&per_page=1&size=medium&orientation=landscape",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ $credentials.pexelsApi.apiKey }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "search-pexels",
+      "name": "Search Pexels Videos",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1540, 0],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const response = $input.first().json;\nconst index = $('Split Pexels Queries').first().json.index;\nconst workDir = $('Split Pexels Queries').first().json.workDir;\nconst query = $('Split Pexels Queries').first().json.query;\n\nif (!response.videos || response.videos.length === 0) {\n  // Return a flag indicating no video found for this query\n  return [{ json: { downloadUrl: null, index, workDir, query, skipped: true } }];\n}\n\nconst video = response.videos[0];\n\n// Find HD or SD file — prefer HD\nlet videoFile = null;\nif (video.video_files && video.video_files.length > 0) {\n  // Sort by height descending, prefer HD (1080p or 720p)\n  const sorted = video.video_files\n    .filter(f => f.file_type === 'video/mp4')\n    .sort((a, b) => (b.height || 0) - (a.height || 0));\n  \n  videoFile = sorted.find(f => f.height >= 720 && f.height <= 1080) || sorted[0];\n}\n\nif (!videoFile || !videoFile.link) {\n  return [{ json: { downloadUrl: null, index, workDir, query, skipped: true } }];\n}\n\nreturn [{\n  json: {\n    downloadUrl: videoFile.link,\n    index,\n    workDir,\n    query,\n    skipped: false,\n    width: videoFile.width,\n    height: videoFile.height\n  }\n}];"
+      },
+      "id": "extract-pexels-url",
+      "name": "Extract Video Download URL",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1760, 0]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "pexels-has-result",
+              "leftValue": "={{ $json.skipped }}",
+              "rightValue": false,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "check-pexels-result",
+      "name": "Has Video Result?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1980, 0]
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.downloadUrl }}",
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "file",
+              "outputPropertyName": "videoData"
+            }
+          }
+        }
+      },
+      "id": "download-pexels-clip",
+      "name": "Download Pexels Clip",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2200, -100],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\nconst fs = require('fs');\n\nfor (const item of items) {\n  const index = item.json.index;\n  const workDir = item.json.workDir;\n  const outputPath = `${workDir}/clip_${index}.mp4`;\n  \n  if (item.binary && item.binary.videoData) {\n    const buffer = await this.helpers.getBinaryDataBuffer(item, 'videoData');\n    fs.writeFileSync(outputPath, buffer);\n    item.json.savedPath = outputPath;\n    item.json.fileSize = buffer.length;\n  } else {\n    item.json.savedPath = null;\n    item.json.error = 'No binary data received';\n  }\n}\n\nreturn items;"
+      },
+      "id": "save-clip-to-disk",
+      "name": "Save Clip to Disk",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2420, -100]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Collect results and check we have enough clips\nconst workDir = $('Setup Workspace & Lock').first().json.workDir;\nconst fs = require('fs');\n\nconst clips = [];\nfor (let i = 0; i < 5; i++) {\n  const path = `${workDir}/clip_${i}.mp4`;\n  if (fs.existsSync(path) && fs.statSync(path).size > 0) {\n    clips.push(path);\n  }\n}\n\nif (clips.length === 0) {\n  throw new Error('No video clips were downloaded successfully. Cannot proceed with video assembly.');\n}\n\n// If we have fewer than 5, that's OK — stitch_video.sh handles it\n// But log a warning\nconst script = $('Parse Script JSON').first().json;\n\nreturn [{\n  json: {\n    clipCount: clips.length,\n    clips,\n    workDir,\n    title: script.title,\n    full_script: script.full_script,\n    warning: clips.length < 3 ? `Only ${clips.length} clips available (wanted 5)` : null\n  }\n}];"
+      },
+      "id": "aggregate-clips",
+      "name": "Aggregate Downloaded Clips",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2640, 0]
+    },
+    {
+      "parameters": {
+        "command": "={{ $json.workDir }}/../../Users/twww/N8n-Media-workflow/scripts/generate_voice.sh \"{{ $json.full_script.replace(/\"/g, '\\\\\"').replace(/\\$/g, '\\\\$') }}\" {{ $json.workDir }}/voiceover.mp3"
+      },
+      "id": "generate-voiceover-cmd",
+      "name": "Generate Voiceover (edge-tts)",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [2860, 0],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate voiceover was generated\nconst workDir = $('Aggregate Downloaded Clips').first().json.workDir;\nconst fs = require('fs');\nconst voPath = `${workDir}/voiceover.mp3`;\n\nif (!fs.existsSync(voPath)) {\n  throw new Error('Voiceover file not found at ' + voPath);\n}\n\nconst stat = fs.statSync(voPath);\nif (stat.size === 0) {\n  throw new Error('Voiceover file is empty (0 bytes). edge-tts may have failed silently.');\n}\n\nreturn [{ json: { voiceover: voPath, voiceoverSize: stat.size, workDir } }];"
+      },
+      "id": "validate-voiceover",
+      "name": "Validate Voiceover File",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3080, 0],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "command": "=/Users/twww/N8n-Media-workflow/scripts/stitch_video.sh \"{{ $('Aggregate Downloaded Clips').first().json.workDir }}\" \"{{ $('Parse Script JSON').first().json.title.replace(/\"/g, '\\\\\"') }}\""
+      },
+      "id": "stitch-video-cmd",
+      "name": "Stitch Video (FFmpeg)",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [3300, 0],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate final video\nconst workDir = $('Aggregate Downloaded Clips').first().json.workDir;\nconst fs = require('fs');\nconst videoPath = `${workDir}/final_video.mp4`;\n\nif (!fs.existsSync(videoPath)) {\n  throw new Error('Final video not found at ' + videoPath);\n}\n\nconst stat = fs.statSync(videoPath);\nif (stat.size === 0) {\n  throw new Error('Final video is empty (0 bytes). FFmpeg may have failed.');\n}\n\nconst script = $('Parse Script JSON').first().json;\n\nreturn [{\n  json: {\n    videoPath,\n    videoSize: stat.size,\n    videoSizeMB: (stat.size / (1024 * 1024)).toFixed(1),\n    title: script.title,\n    description: script.description,\n    tags: script.tags,\n    topic: script.topic,\n    workDir\n  }\n}];"
+      },
+      "id": "validate-video",
+      "name": "Validate Final Video",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3520, 0],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "oAuth2Api",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"snippet\": {\n    \"title\": \"{{ $json.title }}\",\n    \"description\": \"{{ $json.description.replace(/\"/g, '\\\\\"').replace(/\\n/g, '\\\\n') }}\",\n    \"tags\": {{ JSON.stringify($json.tags) }},\n    \"categoryId\": \"28\"\n  },\n  \"status\": {\n    \"privacyStatus\": \"private\",\n    \"selfDeclaredMadeForKids\": false\n  }\n}",
+        "options": {}
+      },
+      "id": "youtube-init-upload",
+      "name": "YouTube Init Resumable Upload",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [3740, 0],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Read the video file and upload to the resumable upload URI\nconst fs = require('fs');\nconst videoPath = $('Validate Final Video').first().json.videoPath;\nconst headers = $input.first().json;\n\n// The resumable upload Location header contains the upload URI\n// n8n HTTP Request node returns response headers in $response.headers\nconst uploadUri = $input.first().json.$response?.headers?.location;\n\nif (!uploadUri) {\n  throw new Error('No upload URI returned from YouTube resumable upload init. Check OAuth2 credentials and API quota.');\n}\n\nreturn [{\n  json: {\n    uploadUri,\n    videoPath,\n    videoSize: fs.statSync(videoPath).size\n  }\n}];"
+      },
+      "id": "extract-upload-uri",
+      "name": "Extract Upload URI",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [3960, 0],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Upload the video file to YouTube\nconst fs = require('fs');\nconst https = require('https');\nconst http = require('http');\nconst { URL } = require('url');\n\nconst uploadUri = $input.first().json.uploadUri;\nconst videoPath = $input.first().json.videoPath;\nconst videoSize = $input.first().json.videoSize;\n\nconst fileBuffer = fs.readFileSync(videoPath);\n\nconst url = new URL(uploadUri);\nconst options = {\n  method: 'PUT',\n  hostname: url.hostname,\n  path: url.pathname + url.search,\n  headers: {\n    'Content-Type': 'video/mp4',\n    'Content-Length': videoSize\n  }\n};\n\nconst response = await new Promise((resolve, reject) => {\n  const req = https.request(options, (res) => {\n    let body = '';\n    res.on('data', (chunk) => body += chunk);\n    res.on('end', () => {\n      try {\n        resolve({ statusCode: res.statusCode, body: JSON.parse(body) });\n      } catch (e) {\n        resolve({ statusCode: res.statusCode, body });\n      }\n    });\n  });\n  req.on('error', reject);\n  req.write(fileBuffer);\n  req.end();\n});\n\nif (response.statusCode !== 200) {\n  throw new Error(`YouTube upload failed with status ${response.statusCode}: ${JSON.stringify(response.body)}`);\n}\n\nconst videoId = response.body.id;\nconst videoUrl = `https://www.youtube.com/watch?v=${videoId}`;\n\nreturn [{\n  json: {\n    videoId,\n    videoUrl,\n    status: 'uploaded',\n    title: $('Validate Final Video').first().json.title,\n    topic: $('Validate Final Video').first().json.topic\n  }\n}];"
+      },
+      "id": "youtube-upload-video",
+      "name": "Upload Video to YouTube",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [4180, 0],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://sheets.googleapis.com/v4/spreadsheets/{{ $credentials.googleSheetsApi.spreadsheetId }}/values/Sheet1!A:F:append?valueInputOption=USER_ENTERED",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "oAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"values\": [\n    [\n      \"{{ new Date().toISOString() }}\",\n      \"{{ $json.topic }}\",\n      \"{{ $json.title }}\",\n      \"{{ $json.videoId }}\",\n      \"{{ $json.videoUrl }}\",\n      \"published\"\n    ]\n  ]\n}",
+        "options": {}
+      },
+      "id": "log-to-sheets",
+      "name": "Log to Google Sheet",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [4400, 0],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Clean up temp files\nconst fs = require('fs');\nconst path = require('path');\nconst workDir = $('Setup Workspace & Lock').first().json.workDir;\n\ntry {\n  const files = fs.readdirSync(workDir);\n  for (const file of files) {\n    if (file === '.lock') continue; // Remove lock separately\n    const filePath = path.join(workDir, file);\n    if (fs.statSync(filePath).isFile()) {\n      fs.unlinkSync(filePath);\n    }\n  }\n} catch (e) {\n  // Non-fatal — log but don't fail\n}\n\n// Remove lock file\nconst lockFile = $('Setup Workspace & Lock').first().json.lockFile;\ntry {\n  if (fs.existsSync(lockFile)) fs.unlinkSync(lockFile);\n} catch (e) {}\n\nreturn [{\n  json: {\n    status: 'success',\n    message: 'Pipeline complete. Temp files cleaned.',\n    videoUrl: $('Upload Video to YouTube').first().json.videoUrl,\n    videoId: $('Upload Video to YouTube').first().json.videoId,\n    title: $('Upload Video to YouTube').first().json.title\n  }\n}];"
+      },
+      "id": "cleanup-success",
+      "name": "Cleanup Temp Files (Success)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [4620, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $credentials.telegramApi.botToken }}/sendMessage",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"chat_id\": \"{{ $credentials.telegramApi.chatId }}\",\n  \"text\": \"✅ YouTube video published!\\n\\nTitle: {{ $json.title }}\\nURL: {{ $json.videoUrl }}\\nVideo ID: {{ $json.videoId }}\",\n  \"parse_mode\": \"HTML\"\n}",
+        "options": {}
+      },
+      "id": "telegram-success",
+      "name": "Telegram Success Notification",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [4840, 0],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Error handler — capture which step failed\nconst errorItems = $input.all();\nlet errorMessage = 'Unknown error';\nlet failedStep = 'unknown';\n\nfor (const item of errorItems) {\n  if (item.json.error) {\n    errorMessage = typeof item.json.error === 'object' ? JSON.stringify(item.json.error) : item.json.error;\n  }\n  if (item.json.message) {\n    errorMessage = item.json.message;\n  }\n}\n\n// Try to identify the failed step from the error context\nconst workDir = '/tmp/youtube-automation';\n\nreturn [{\n  json: {\n    status: 'failed',\n    error: errorMessage,\n    failedStep,\n    timestamp: new Date().toISOString(),\n    workDir\n  }\n}];"
+      },
+      "id": "error-handler",
+      "name": "Error Handler",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2200, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.telegram.org/bot{{ $credentials.telegramApi.botToken }}/sendMessage",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"chat_id\": \"{{ $credentials.telegramApi.chatId }}\",\n  \"text\": \"❌ YouTube Pipeline FAILED\\n\\nError: {{ $json.error }}\\nStep: {{ $json.failedStep }}\\nTime: {{ $json.timestamp }}\",\n  \"parse_mode\": \"HTML\"\n}",
+        "options": {}
+      },
+      "id": "telegram-error",
+      "name": "Telegram Error Notification",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2420, 300],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "=https://sheets.googleapis.com/v4/spreadsheets/{{ $credentials.googleSheetsApi.spreadsheetId }}/values/Sheet1!A:F:append?valueInputOption=USER_ENTERED",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "oAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"values\": [\n    [\n      \"{{ $json.timestamp }}\",\n      \"{{ $json.failedStep }}\",\n      \"FAILED: {{ $json.error.substring(0, 100) }}\",\n      \"\",\n      \"\",\n      \"failed\"\n    ]\n  ]\n}",
+        "options": {}
+      },
+      "id": "log-error-to-sheets",
+      "name": "Log Error to Google Sheet",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2640, 300],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Clean up temp files and remove lock on failure\nconst fs = require('fs');\nconst path = require('path');\nconst workDir = '/tmp/youtube-automation';\n\ntry {\n  if (fs.existsSync(workDir)) {\n    const files = fs.readdirSync(workDir);\n    for (const file of files) {\n      const filePath = path.join(workDir, file);\n      if (fs.statSync(filePath).isFile()) {\n        fs.unlinkSync(filePath);\n      }\n    }\n  }\n} catch (e) {\n  // Non-fatal\n}\n\nreturn [{ json: { cleaned: true } }];"
+      },
+      "id": "cleanup-failure",
+      "name": "Cleanup Temp Files (Failure)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2860, 300]
+    }
+  ],
+  "connections": {
+    "Daily 6AM UTC Trigger": {
+      "main": [
+        [
+          {
+            "node": "Setup Workspace & Lock",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Setup Workspace & Lock": {
+      "main": [
+        [
+          {
+            "node": "Fetch Google Trends RSS",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch Google Trends RSS": {
+      "main": [
+        [
+          {
+            "node": "Parse Trending Topics",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Error Handler",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Trending Topics": {
+      "main": [
+        [
+          {
+            "node": "Generate Script via Claude",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Error Handler",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate Script via Claude": {
+      "main": [
+        [
+          {
+            "node": "Parse Script JSON",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Error Handler",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Script JSON": {
+      "main": [
+        [
+          {
+            "node": "Split Pexels Queries",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Error Handler",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split Pexels Queries": {
+      "main": [
+        [
+          {
+            "node": "Search Pexels Videos",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Search Pexels Videos": {
+      "main": [
+        [
+          {
+            "node": "Extract Video Download URL",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Error Handler",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Video Download URL": {
+      "main": [
+        [
+          {
+            "node": "Has Video Result?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Video Result?": {
+      "main": [
+        [
+          {
+            "node": "Download Pexels Clip",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Aggregate Downloaded Clips",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download Pexels Clip": {
+      "main": [
+        [
+          {
+            "node": "Save Clip to Disk",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Error Handler",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Clip to Disk": {
+      "main": [
+        [
+          {
+            "node": "Aggregate Downloaded Clips",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Aggregate Downloaded Clips": {
+      "main": [
+        [
+          {
+            "node": "Generate Voiceover (edge-tts)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate Voiceover (edge-tts)": {
+      "main": [
+        [
+          {
+            "node": "Validate Voiceover File",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Error Handler",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Voiceover File": {
+      "main": [
+        [
+          {
+            "node": "Stitch Video (FFmpeg)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Error Handler",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Stitch Video (FFmpeg)": {
+      "main": [
+        [
+          {
+            "node": "Validate Final Video",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Error Handler",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Final Video": {
+      "main": [
+        [
+          {
+            "node": "YouTube Init Resumable Upload",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Error Handler",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "YouTube Init Resumable Upload": {
+      "main": [
+        [
+          {
+            "node": "Extract Upload URI",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Error Handler",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Upload URI": {
+      "main": [
+        [
+          {
+            "node": "Upload Video to YouTube",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Error Handler",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upload Video to YouTube": {
+      "main": [
+        [
+          {
+            "node": "Log to Google Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Error Handler",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log to Google Sheet": {
+      "main": [
+        [
+          {
+            "node": "Cleanup Temp Files (Success)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Error Handler",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Cleanup Temp Files (Success)": {
+      "main": [
+        [
+          {
+            "node": "Telegram Success Notification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Error Handler": {
+      "main": [
+        [
+          {
+            "node": "Telegram Error Notification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Telegram Error Notification": {
+      "main": [
+        [
+          {
+            "node": "Log Error to Google Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Error to Google Sheet": {
+      "main": [
+        [
+          {
+            "node": "Cleanup Temp Files (Failure)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Africa/Johannesburg",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "youtube-automation"
+    },
+    {
+      "name": "faceless-channel"
+    }
+  ]
+}
